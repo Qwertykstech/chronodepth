@@ -9,10 +9,13 @@
 
 @interface CDFlashlightBeamControl : UIControl
 @property (nonatomic, assign) CGFloat level; // 0.0 .. 1.0
+@property (nonatomic, assign) BOOL warmMode; // YES = warm yellow amber, NO = cool white
 @property (nonatomic, strong) UIColor *accentColor;
 @property (nonatomic, strong) UIColor *cardBgColor;
 @property (nonatomic, copy) void (^onLevelChanged)(CGFloat level);
+@property (nonatomic, copy) void (^onWarmModeToggled)(BOOL warmMode);
 @property (nonatomic, assign) NSInteger lastHapticNotch;
+@property (nonatomic, assign) BOOL touchStartedOnIcon;
 @end
 
 @implementation CDFlashlightBeamControl
@@ -27,6 +30,7 @@
         _accentColor = accent;
         _cardBgColor = cardBg;
         _level = 0.75;
+        _warmMode = NO;
         _lastHapticNotch = 3;
         [self.heightAnchor constraintEqualToConstant:220.0].active = YES;
     }
@@ -38,9 +42,13 @@
     [self setNeedsDisplay];
 }
 
+- (void)setWarmMode:(BOOL)warmMode {
+    _warmMode = warmMode;
+    [self setNeedsDisplay];
+}
+
 - (void)_updateWithTouch:(UITouch *)touch {
     CGFloat y = [touch locationInView:self].y;
-    // Active vertical drag range for the horizontal light bar: y in [28 .. 136]
     CGFloat minY = 28.0;
     CGFloat maxY = 136.0;
     CGFloat norm = 1.0 - ((y - minY) / (maxY - minY));
@@ -58,11 +66,24 @@
 }
 
 - (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    CGPoint pt = [touch locationInView:self];
+    CGFloat cx = CGRectGetWidth(self.bounds) * 0.5;
+    // Tap directly on the flashlight icon at the bottom (y >= 145) switches Warm Yellow <-> Cool White!
+    if (pt.y >= 144.0 && fabs(pt.x - cx) <= 44.0) {
+        self.touchStartedOnIcon = YES;
+        self.warmMode = !self.warmMode;
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen impactOccurred];
+        if (self.onWarmModeToggled) self.onWarmModeToggled(self.warmMode);
+        return NO;
+    }
+    self.touchStartedOnIcon = NO;
     [self _updateWithTouch:touch];
     return YES;
 }
 
 - (BOOL)continueTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    if (self.touchStartedOnIcon) return NO;
     [self _updateWithTouch:touch];
     return YES;
 }
@@ -74,8 +95,13 @@
     CGFloat W = CGRectGetWidth(self.bounds);
     CGFloat cx = W * 0.5;
 
+    // Beam color reflects active color mode: Warm Golden-Yellow vs Crisp Cool-White!
+    UIColor *activeTint = self.warmMode
+        ? [UIColor colorWithRed:1.00 green:0.74 blue:0.28 alpha:1.0]
+        : [UIColor colorWithRed:0.94 green:0.96 blue:1.00 alpha:1.0];
+
     CGFloat r = 0.96, g = 0.76, b = 0.62, a = 1.0;
-    [self.accentColor getRed:&r green:&g blue:&b alpha:&a];
+    [activeTint getRed:&r green:&g blue:&b alpha:&a];
 
     // Coordinates matching Image 2 proportions
     CGFloat torchTopY = 152.0;
@@ -140,18 +166,18 @@
 
     CGColorSpaceRelease(cs);
 
-    // 3. Horizontal peach pill slider bar across barY
+    // 3. Horizontal pill slider bar across barY
     CGFloat barW = 104.0;
     CGFloat barH = 5.5;
     UIBezierPath *barPill = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(cx - barW * 0.5, barY - barH * 0.5, barW, barH)
                                                        cornerRadius:barH * 0.5];
-    [self.accentColor setFill];
+    [activeTint setFill];
     [barPill fill];
 
-    // 4. Crisp vector flashlight silhouette below beam (exact Image 2 shape!)
+    // 4. Crisp vector flashlight silhouette below beam (tap to switch Yellow <-> White!)
     UIColor *torchColor = (self.level > 0.02)
-        ? self.accentColor
-        : [self.accentColor colorWithAlphaComponent:0.45];
+        ? activeTint
+        : [activeTint colorWithAlphaComponent:0.45];
     [torchColor setFill];
 
     // Top lens rim cap
@@ -193,6 +219,8 @@
 @property (nonatomic, strong) UIView *scanBarThumb;
 @property (nonatomic, strong) NSArray<CDBluetoothDeviceInfo *> *btDevices;
 @property (nonatomic, strong) CDFlashlightBeamControl *beamControl;
+@property (nonatomic, strong) UILabel *flashlightModeLabel;
+@property (nonatomic, assign) BOOL wifiShowAllExpanded;
 @end
 
 @implementation CDShadeDialogOverlay
@@ -329,10 +357,12 @@
 - (UIView *)_makeToggleRowWithIcon:(NSString *)iconName
                              title:(NSString *)title
                           subtitle:(NSString *)subtitle
-                                isOn:(BOOL)isOn
+                              isOn:(BOOL)isOn
+                           enabled:(BOOL)enabled
                             action:(SEL)action {
     UIView *row = [[UIView alloc] init];
     row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.alpha = enabled ? 1.0 : 0.45;
     [row.heightAnchor constraintEqualToConstant:52.0].active = YES;
 
     UIView *leftAnchorView = row;
@@ -361,6 +391,7 @@
 
     UISwitch *sw = [[UISwitch alloc] init];
     sw.on = isOn;
+    sw.enabled = enabled;
     sw.onTintColor = self.accentColor;
     sw.thumbTintColor = isOn ? self.darkInkColor : [UIColor colorWithWhite:0.80 alpha:1.0];
     sw.translatesAutoresizingMaskIntoConstraints = NO;
@@ -466,18 +497,21 @@
     }
 }
 
-/// Photo 1: Интернет Dialog
+/// Photo 1: Интернет Dialog (with SIM card check + expandable "Показать все" Wi-Fi list!)
 - (void)_buildInternetDialog {
     [self _addHeaderTitle:@"Интернет"
                  subtitle:@"Чтобы подключиться к сети, нажмите на её название."
               withScanBar:YES];
 
-    NSString *carrier = [CDSystemBridge carrierDisplayName];
-    BOOL cellOn = [CDSystemBridge isCellularDataEnabled];
-    [self.bodyStack addArrangedSubview:[self _makeToggleRowWithIcon:@"cellularbars"
+    BOOL hasSIM = [CDSystemBridge hasSIMCard];
+    NSString *carrier = hasSIM ? [CDSystemBridge carrierDisplayName] : @"Нет SIM-карты";
+    BOOL cellOn = hasSIM && [CDSystemBridge isCellularDataEnabled];
+    NSString *cellSub = hasSIM ? (cellOn ? @"LTE" : @"Отключено") : @"Недоступно";
+    [self.bodyStack addArrangedSubview:[self _makeToggleRowWithIcon:(hasSIM ? @"cellularbars" : @"simcard")
                                                               title:carrier
-                                                           subtitle:(cellOn ? @"LTE" : @"Отключено")
+                                                           subtitle:cellSub
                                                                isOn:cellOn
+                                                            enabled:hasSIM
                                                              action:@selector(_cellSwitchChanged:)]];
 
     NSString *ssid = nil;
@@ -486,9 +520,10 @@
                                                               title:@"Wi-Fi"
                                                            subtitle:nil
                                                                isOn:wifiOn
+                                                            enabled:YES
                                                              action:@selector(_wifiSwitchChanged:)]];
 
-    // Connected Wi-Fi Highlight Capsule (exact warm brown capsule from Photo 1!)
+    // Connected Wi-Fi Highlight Capsule
     if (wifiOn && ssid.length > 0) {
         UIControl *connCard = [[UIControl alloc] init];
         connCard.backgroundColor = self.connectedCardColor;
@@ -536,25 +571,68 @@
         [self.bodyStack addArrangedSubview:connCard];
     }
 
-    // Known / saved Wi-Fi networks list (up to 3 rows)
+    // Known / saved Wi-Fi networks list — expands into scrollable full list when "Показать все" is tapped!
     if (wifiOn) {
         NSArray<NSString *> *known = [CDSystemBridge knownWiFiNetworkNames];
-        NSUInteger shown = MIN((NSUInteger)3, known.count);
-        for (NSUInteger i = 0; i < shown; i++) {
-            UIButton *netRow = [self _makeSimpleActionRowWithLeftIcon:@"wifi"
-                                                                title:known[i]
-                                                            rightIcon:@"lock"
-                                                               action:@selector(_openWiFiSettings)];
-            [self.bodyStack addArrangedSubview:netRow];
+        if (self.wifiShowAllExpanded && known.count > 0) {
+            UIScrollView *netScroll = [[UIScrollView alloc] init];
+            netScroll.translatesAutoresizingMaskIntoConstraints = NO;
+            CGFloat listH = MIN(220.0, (CGFloat)known.count * 44.0);
+            [netScroll.heightAnchor constraintEqualToConstant:listH].active = YES;
+
+            UIStackView *netStack = [[UIStackView alloc] init];
+            netStack.axis = UILayoutConstraintAxisVertical;
+            netStack.spacing = 2.0;
+            netStack.translatesAutoresizingMaskIntoConstraints = NO;
+            [netScroll addSubview:netStack];
+            [NSLayoutConstraint activateConstraints:@[
+                [netStack.topAnchor constraintEqualToAnchor:netScroll.topAnchor],
+                [netStack.leadingAnchor constraintEqualToAnchor:netScroll.leadingAnchor],
+                [netStack.trailingAnchor constraintEqualToAnchor:netScroll.trailingAnchor],
+                [netStack.bottomAnchor constraintEqualToAnchor:netScroll.bottomAnchor],
+                [netStack.widthAnchor constraintEqualToAnchor:netScroll.widthAnchor]
+            ]];
+
+            for (NSString *netName in known) {
+                [netStack addArrangedSubview:[self _makeSimpleActionRowWithLeftIcon:@"wifi"
+                                                                              title:netName
+                                                                          rightIcon:@"lock"
+                                                                             action:@selector(_openWiFiSettings)]];
+            }
+            [self.bodyStack addArrangedSubview:netScroll];
+
+            [self.bodyStack addArrangedSubview:[self _makeSimpleActionRowWithLeftIcon:@"chevron.up"
+                                                                                title:@"Свернуть список"
+                                                                            rightIcon:nil
+                                                                               action:@selector(_toggleShowAllWiFi)]];
+        } else {
+            NSUInteger shown = MIN((NSUInteger)2, known.count);
+            for (NSUInteger i = 0; i < shown; i++) {
+                [self.bodyStack addArrangedSubview:[self _makeSimpleActionRowWithLeftIcon:@"wifi"
+                                                                                    title:known[i]
+                                                                                rightIcon:@"lock"
+                                                                                   action:@selector(_openWiFiSettings)]];
+            }
+            NSString *showAllTitle = (known.count > 2)
+                ? [NSString stringWithFormat:@"Показать все (%lu)", (unsigned long)known.count]
+                : @"Показать все";
+            SEL showAllSel = (known.count > 2) ? @selector(_toggleShowAllWiFi) : @selector(_openWiFiSettings);
+            [self.bodyStack addArrangedSubview:[self _makeSimpleActionRowWithLeftIcon:@"chevron.right"
+                                                                                title:showAllTitle
+                                                                            rightIcon:nil
+                                                                               action:showAllSel]];
         }
     }
 
-    [self.bodyStack addArrangedSubview:[self _makeSimpleActionRowWithLeftIcon:@"chevron.right"
-                                                                        title:@"Показать все"
-                                                                    rightIcon:nil
-                                                                       action:@selector(_openWiFiSettings)]];
-
     [self _addFooterWithLeftTitle:@"Настройки Wi-Fi" leftAction:@selector(_openWiFiSettings)];
+}
+
+- (void)_toggleShowAllWiFi {
+    self.wifiShowAllExpanded = !self.wifiShowAllExpanded;
+    [UIView animateWithDuration:0.24 animations:^{
+        [self _populateBody];
+        [self layoutIfNeeded];
+    }];
 }
 
 /// Photo 2: Bluetooth Dialog (with real paired/connected devices!)
@@ -568,6 +646,7 @@
                                                               title:@"Использовать Bluetooth"
                                                            subtitle:nil
                                                                isOn:btOn
+                                                            enabled:YES
                                                              action:@selector(_btSwitchChanged:)]];
 
     if (btOn) {
@@ -751,6 +830,7 @@
     CDFlashlightBeamControl *beam = [[CDFlashlightBeamControl alloc] initWithAccent:self.accentColor cardBg:self.cardBgColor];
     NSUInteger cur = [CDSystemBridge flashlightLevel];
     beam.level = (cur > 0) ? ((CGFloat)cur / 4.0) : 0.75;
+    beam.warmMode = [CDSystemBridge isFlashlightWarmMode];
     if (cur == 0) {
         [CDSystemBridge setFlashlightFloatLevel:0.75];
     }
@@ -760,8 +840,33 @@
         __strong typeof(weakSelf) s = weakSelf;
         if (s && s.onStateChanged) s.onStateChanged();
     };
+    beam.onWarmModeToggled = ^(BOOL warm) {
+        [CDSystemBridge setFlashlightWarmMode:warm];
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) {
+            s.flashlightModeLabel.text = warm
+                ? @"Жёлтое свечение • Нажмите на фонарик"
+                : @"Белое свечение • Нажмите на фонарик";
+            s.flashlightModeLabel.textColor = warm
+                ? [UIColor colorWithRed:1.0 green:0.78 blue:0.36 alpha:0.95]
+                : [UIColor colorWithWhite:0.86 alpha:0.90];
+            if (s.onStateChanged) s.onStateChanged();
+        }
+    };
     self.beamControl = beam;
     [self.bodyStack addArrangedSubview:beam];
+
+    UILabel *modeLbl = [[UILabel alloc] init];
+    modeLbl.text = beam.warmMode
+        ? @"Жёлтое свечение • Нажмите на фонарик"
+        : @"Белое свечение • Нажмите на фонарик";
+    modeLbl.textColor = beam.warmMode
+        ? [UIColor colorWithRed:1.0 green:0.78 blue:0.36 alpha:0.95]
+        : [UIColor colorWithWhite:0.86 alpha:0.90];
+    modeLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    modeLbl.textAlignment = NSTextAlignmentCenter;
+    self.flashlightModeLabel = modeLbl;
+    [self.bodyStack addArrangedSubview:modeLbl];
 
     [self _addFooterWithLeftTitle:@"Отключить" leftAction:@selector(_turnOffFlashlightTapped)];
 }

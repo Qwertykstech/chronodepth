@@ -41,6 +41,7 @@ typedef void (*CDMRGetNowPlayingIsPlayingFunc)(dispatch_queue_t queue, void (^co
 typedef Boolean (*CDMRSendCommandFunc)(unsigned int command, CFDictionaryRef options);
 typedef BOOL (*CDCTCellularGetFunc)(void);
 typedef void (*CDCTCellularSetFunc)(BOOL enabled);
+typedef CFStringRef (*CDCTSIMGetStatusFunc)(void);
 
 static id CDSharedOf(NSString *className, NSString *selName) {
     Class cls = NSClassFromString(className);
@@ -135,16 +136,92 @@ static id CDSharedOf(NSString *className, NSString *selName) {
                     }
                 }
             }
-            if (names.count >= 4) break;
+            if (names.count >= 30) break;
         }
         if (names.count > 0) break;
     }
+    [names sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
     return names;
 }
 
-#pragma mark - Cellular & Carrier
+#pragma mark - Cellular, Carrier & SIM Card Detection
+
++ (BOOL)hasSIMCard {
+    // 1. Direct CoreTelephony SIM status check (fast & works for physical SIM)
+    static CDCTSIMGetStatusFunc simStatusFn = NULL;
+    static dispatch_once_t simOnce;
+    dispatch_once(&simOnce, ^{
+        void *h = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY);
+        if (h) simStatusFn = (CDCTSIMGetStatusFunc)dlsym(h, "CTSIMSupportGetSIMStatus");
+    });
+
+    BOOL simExplicitlyReady = NO;
+    if (simStatusFn) {
+        CFStringRef stRef = simStatusFn();
+        if (stRef) {
+            NSString *st = (__bridge NSString *)stRef;
+            if ([st containsString:@"Ready"]) {
+                simExplicitlyReady = YES;
+            } else if ([st containsString:@"NotInserted"]) {
+                // Double-check eSIM via CTTelephonyNetworkInfo before returning NO
+                simExplicitlyReady = NO;
+            }
+        }
+    }
+    if (simExplicitlyReady) return YES;
+
+    // 2. Check active cellular providers (covers eSIM & Dual SIM on iOS 15-17!)
+    Class netInfoCls = NSClassFromString(@"CTTelephonyNetworkInfo");
+    if (netInfoCls) {
+        @try {
+            static id gNetInfo = nil;
+            static dispatch_once_t niOnce;
+            dispatch_once(&niOnce, ^{ gNetInfo = [[netInfoCls alloc] init]; });
+            SEL provSel = NSSelectorFromString(@"serviceSubscriberCellularProviders");
+            if (gNetInfo && [gNetInfo respondsToSelector:provSel]) {
+                typedef NSDictionary *(*DictIMP)(id, SEL);
+                NSDictionary *providers = ((DictIMP)objc_msgSend)(gNetInfo, provSel);
+                for (id key in providers) {
+                    id carrier = providers[key];
+                    SEL mccSel = NSSelectorFromString(@"mobileCountryCode");
+                    SEL mncSel = NSSelectorFromString(@"mobileNetworkCode");
+                    NSString *mcc = [carrier respondsToSelector:mccSel] ? ((NSString *(*)(id, SEL))objc_msgSend)(carrier, mccSel) : nil;
+                    NSString *mnc = [carrier respondsToSelector:mncSel] ? ((NSString *(*)(id, SEL))objc_msgSend)(carrier, mncSel) : nil;
+                    if (mcc.length > 0 || mnc.length > 0) {
+                        return YES;
+                    }
+                }
+            }
+        } @catch (NSException *ex) {}
+    }
+
+    // 3. Fallback: check SBTelephonyManager operatorName
+    id tm = CDSharedOf(@"SBTelephonyManager", @"sharedTelephonyManager");
+    if (tm) {
+        @try {
+            SEL sel = NSSelectorFromString(@"operatorName");
+            if ([tm respondsToSelector:sel]) {
+                typedef NSString *(*StrIMP)(id, SEL);
+                NSString *op = [((StrIMP)objc_msgSend)(tm, sel) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                NSString *lower = op.lowercaseString;
+                if (op.length > 0 &&
+                    ![lower containsString:@"no sim"] &&
+                    ![lower containsString:@"нет sim"] &&
+                    ![lower containsString:@"немає sim"] &&
+                    ![lower containsString:@"no service"]) {
+                    return YES;
+                }
+            }
+        } @catch (NSException *ex) {}
+    }
+
+    return NO;
+}
 
 + (NSString *)carrierDisplayName {
+    if (![self hasSIMCard]) {
+        return @"Нет SIM";
+    }
     id tm = CDSharedOf(@"SBTelephonyManager", @"sharedTelephonyManager");
     if (tm) {
         @try {
@@ -160,6 +237,9 @@ static id CDSharedOf(NSString *className, NSString *selName) {
 }
 
 + (BOOL)isCellularDataEnabled {
+    if (![self hasSIMCard]) {
+        return NO;
+    }
     static CDCTCellularGetFunc getFn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -182,6 +262,9 @@ static id CDSharedOf(NSString *className, NSString *selName) {
 }
 
 + (void)setCellularDataEnabled:(BOOL)enabled {
+    if (![self hasSIMCard]) {
+        return;
+    }
     static CDCTCellularSetFunc setFn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -335,7 +418,7 @@ static id CDSharedOf(NSString *className, NSString *selName) {
     } @catch (NSException *ex) {}
 }
 
-#pragma mark - Flashlight
+#pragma mark - Flashlight (Bug-Free Off + Continuous Brightness + Warm/White Mode!)
 
 + (NSUInteger)flashlightLevel {
     id fc = CDSharedOf(@"SBUIFlashlightController", @"sharedInstance");
@@ -344,27 +427,73 @@ static id CDSharedOf(NSString *className, NSString *selName) {
             SEL sel = NSSelectorFromString(@"level");
             if ([fc respondsToSelector:sel]) {
                 typedef NSUInteger (*UIntIMP)(id, SEL);
-                return ((UIntIMP)objc_msgSend)(fc, sel);
+                NSUInteger lvl = ((UIntIMP)objc_msgSend)(fc, sel);
+                if (lvl > 0) return lvl;
             }
         } @catch (NSException *ex) {}
     }
     AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
-    return (dev.hasTorch && dev.torchMode == AVCaptureTorchModeOn) ? 3 : 0;
+    if (dev.hasTorch && dev.torchMode == AVCaptureTorchModeOn) {
+        return (NSUInteger)MAX(1, MIN(4, (NSInteger)llroundf(dev.torchLevel * 4.0f)));
+    }
+    return 0;
+}
+
++ (void)_forceTurnOffAVCaptureTorch {
+    AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (dev.hasTorch && dev.torchMode != AVCaptureTorchModeOff) {
+        NSError *err = nil;
+        if ([dev lockForConfiguration:&err]) {
+            dev.torchMode = AVCaptureTorchModeOff;
+            [dev unlockForConfiguration];
+        }
+    }
 }
 
 + (void)setFlashlightLevel:(NSUInteger)level {
     NSUInteger clamped = MIN((NSUInteger)4, level);
     id fc = CDSharedOf(@"SBUIFlashlightController", @"sharedInstance");
-    if (fc) {
-        @try {
-            if (clamped == 0) {
+
+    if (clamped == 0) {
+        // Turn OFF EVERY possible torch owner so the LED NEVER stays stuck ON!
+        if (fc) {
+            @try {
+                id avFl = [fc valueForKey:@"_flashlight"];
+                if (avFl) {
+                    SEL setFlSel = NSSelectorFromString(@"setFlashlightLevel:withError:");
+                    if ([avFl respondsToSelector:setFlSel]) {
+                        NSError *err = nil;
+                        typedef BOOL (*SetFlIMP)(id, SEL, float, NSError **);
+                        ((SetFlIMP)objc_msgSend)(avFl, setFlSel, 0.0f, &err);
+                    }
+                    SEL offPowSel = NSSelectorFromString(@"turnPowerOff");
+                    if ([avFl respondsToSelector:offPowSel]) {
+                        typedef void (*VoidIMP)(id, SEL);
+                        ((VoidIMP)objc_msgSend)(avFl, offPowSel);
+                    }
+                }
+            } @catch (NSException *ex) {}
+
+            @try {
+                SEL setSel = NSSelectorFromString(@"setLevel:");
+                if ([fc respondsToSelector:setSel]) {
+                    typedef void (*SetUIntIMP)(id, SEL, NSUInteger);
+                    ((SetUIntIMP)objc_msgSend)(fc, setSel, 0);
+                }
                 SEL offSel = NSSelectorFromString(@"turnFlashlightOffForReason:");
                 if ([fc respondsToSelector:offSel]) {
                     typedef void (*OffIMP)(id, SEL, NSString *);
-                    ((OffIMP)objc_msgSend)(fc, offSel, @"ChronoDepth");
-                    return;
+                    ((OffIMP)objc_msgSend)(fc, offSel, nil);
                 }
-            }
+            } @catch (NSException *ex) {}
+        }
+        [self _forceTurnOffAVCaptureTorch];
+        return;
+    }
+
+    // Turning ON: use SBUIFlashlightController as single clean owner (no competing AVCaptureDevice lock!)
+    if (fc) {
+        @try {
             SEL sel = NSSelectorFromString(@"setLevel:");
             if ([fc respondsToSelector:sel]) {
                 typedef void (*SetUIntIMP)(id, SEL, NSUInteger);
@@ -373,15 +502,12 @@ static id CDSharedOf(NSString *className, NSString *selName) {
             }
         } @catch (NSException *ex) {}
     }
+
     AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
     if (dev.hasTorch) {
         NSError *err = nil;
         if ([dev lockForConfiguration:&err]) {
-            if (clamped == 0) {
-                dev.torchMode = AVCaptureTorchModeOff;
-            } else {
-                [dev setTorchModeOnWithLevel:((float)clamped / 4.0f) error:&err];
-            }
+            [dev setTorchModeOnWithLevel:((float)clamped / 4.0f) error:&err];
             [dev unlockForConfiguration];
         }
     }
@@ -389,21 +515,69 @@ static id CDSharedOf(NSString *className, NSString *selName) {
 
 + (void)setFlashlightFloatLevel:(CGFloat)normalizedLevel {
     CGFloat clamped = MAX(0.0, MIN(1.0, normalizedLevel));
-    if (clamped < 0.03) {
+    if (clamped < 0.04) {
         [self setFlashlightLevel:0];
         return;
     }
-    // Sync SpringBoard's discrete level (1..4) AND fine-tune continuous AVCaptureDevice level
+
     NSUInteger discrete = (NSUInteger)MAX(1, MIN(4, (NSInteger)llround(clamped * 4.0)));
-    [self setFlashlightLevel:discrete];
+    id fc = CDSharedOf(@"SBUIFlashlightController", @"sharedInstance");
+    if (fc) {
+        @try {
+            SEL setSel = NSSelectorFromString(@"setLevel:");
+            if ([fc respondsToSelector:setSel]) {
+                typedef void (*SetUIntIMP)(id, SEL, NSUInteger);
+                ((SetUIntIMP)objc_msgSend)(fc, setSel, discrete);
+            }
+            // Fine continuous dimming on SBUIFlashlightController's OWN _flashlight (never creates a competing lock!)
+            id avFl = [fc valueForKey:@"_flashlight"];
+            SEL setFlSel = NSSelectorFromString(@"setFlashlightLevel:withError:");
+            if (avFl && [avFl respondsToSelector:setFlSel]) {
+                NSError *err = nil;
+                typedef BOOL (*SetFlIMP)(id, SEL, float, NSError **);
+                ((SetFlIMP)objc_msgSend)(avFl, setFlSel, (float)MAX(0.05, clamped), &err);
+            }
+            return;
+        } @catch (NSException *ex) {}
+    }
 
     AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
     if (dev.hasTorch) {
         NSError *err = nil;
         if ([dev lockForConfiguration:&err]) {
-            [dev setTorchModeOnWithLevel:(float)MAX(0.05, MIN(1.0, clamped)) error:&err];
+            [dev setTorchModeOnWithLevel:(float)MAX(0.05, clamped) error:&err];
             [dev unlockForConfiguration];
         }
+    }
+}
+
++ (BOOL)isFlashlightWarmMode {
+    CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("flashlightWarmMode"), CFSTR("com.chronodepth.prefs"));
+    if (val) {
+        BOOL res = [(__bridge id)val boolValue];
+        CFRelease(val);
+        return res;
+    }
+    return NO;
+}
+
++ (void)setFlashlightWarmMode:(BOOL)warm {
+    CFPreferencesSetAppValue(CFSTR("flashlightWarmMode"), warm ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.chronodepth.prefs"));
+    CFPreferencesAppSynchronize(CFSTR("com.chronodepth.prefs"));
+
+    // Sync with PoomSmart's Amber LED driver if present on the device (mode 1 = warm amber, 0 = white)
+    CFPreferencesSetAppValue(CFSTR("mode"), (__bridge CFPropertyListRef)@(warm ? 1 : 0), CFSTR("com.ps.amber"));
+    CFPreferencesAppSynchronize(CFSTR("com.ps.amber"));
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                         CFSTR("com.ps.amber/ReloadPrefs"), NULL, NULL, YES);
+
+    // Re-apply current flashlight level so hardware LED updates color temperature immediately if on
+    NSUInteger curLvl = [self flashlightLevel];
+    if (curLvl > 0) {
+        [self setFlashlightLevel:0];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self setFlashlightLevel:curLvl];
+        });
     }
 }
 
@@ -789,27 +963,38 @@ static void *CDMediaRemoteHandle(void) {
 
 + (void)openSystemURLString:(NSString *)urlString {
     if (urlString.length == 0) return;
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (!url) return;
+
+    // Inside SpringBoard, "prefs:root=..." works more reliably than "App-Prefs:root=..."
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if ([urlString hasPrefix:@"App-Prefs:"]) {
+        [candidates addObject:[urlString stringByReplacingOccurrencesOfString:@"App-Prefs:" withString:@"prefs:"]];
+        [candidates addObject:urlString];
+    } else {
+        [candidates addObject:urlString];
+    }
 
     id ws = CDSharedOf(@"LSApplicationWorkspace", @"defaultWorkspace");
     if (ws) {
-        @try {
-            SEL sel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
-            if ([ws respondsToSelector:sel]) {
-                typedef BOOL (*OpenURLIMP)(id, SEL, NSURL *, NSDictionary *);
-                if (((OpenURLIMP)objc_msgSend)(ws, sel, url, nil)) {
-                    return;
-                }
+        SEL sel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+        if ([ws respondsToSelector:sel]) {
+            typedef BOOL (*OpenURLIMP)(id, SEL, NSURL *, NSDictionary *);
+            for (NSString *cand in candidates) {
+                NSURL *u = [NSURL URLWithString:cand];
+                if (!u) continue;
+                @try {
+                    if (((OpenURLIMP)objc_msgSend)(ws, sel, u, nil)) {
+                        return;
+                    }
+                } @catch (NSException *ex) {}
             }
-        } @catch (NSException *ex) {}
+        }
     }
 
-    // Fallback: open Settings app directly if deep-link didn't route
     if ([urlString hasPrefix:@"App-Prefs:"] || [urlString hasPrefix:@"prefs:"]) {
         [self openAppWithBundleID:@"com.apple.Preferences"];
     } else {
-        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        NSURL *url = [NSURL URLWithString:urlString];
+        if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
     }
 }
 

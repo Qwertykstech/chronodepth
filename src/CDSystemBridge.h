@@ -25,7 +25,8 @@
 + (void)setWiFiEnabled:(BOOL)enabled;
 + (NSArray<NSString *> *)knownWiFiNetworkNames;
 
-// Cellular / Carrier
+// Cellular / Carrier / SIM
++ (BOOL)hasSIMCard;
 + (NSString *)carrierDisplayName;
 + (BOOL)isCellularDataEnabled;
 + (void)setCellularDataEnabled:(BOOL)enabled;
@@ -37,10 +38,12 @@
 + (NSString *)connectedBluetoothDeviceName;
 + (void)toggleBluetoothDeviceConnection:(CDBluetoothDeviceInfo *)device;
 
-// Flashlight (0..4 discrete or 0.0..1.0 continuous)
+// Flashlight (0..4 discrete or 0.0..1.0 continuous + warm yellow / cool white mode)
 + (NSUInteger)flashlightLevel;
 + (void)setFlashlightLevel:(NSUInteger)level;
 + (void)setFlashlightFloatLevel:(CGFloat)normalizedLevel;
++ (BOOL)isFlashlightWarmMode;
++ (void)setFlashlightWarmMode:(BOOL)warm;
 
 // Dark Mode, Low Power, Airplane, Rotation Lock, Night Shift, DND
 + (BOOL)isDarkModeEnabled;

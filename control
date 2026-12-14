@@ -1,6 +1,6 @@
 Package: com.chronodepth.tweak
 Name: ChronoDepth
-Version: 0.8
+Version: 0.9
 Architecture: iphoneos-arm
 Description: Replaces stock iOS 15-17 Lock Screen clock with iOS 26 Liquid Glass, One UI Adaptive Object Contour, and Pixel clock styles + Universal Vision Depth Effect, Android 16 Shade, and Pixel PIN Pad.
 Maintainer: Qwertykstech

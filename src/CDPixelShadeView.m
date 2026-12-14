@@ -702,7 +702,15 @@ static void CDHapticImpact(UIImpactFeedbackStyle style) {
     self.btTile.onTap         = ^{ [CDSystemBridge setBluetoothEnabled:![CDSystemBridge isBluetoothEnabled]]; [weakSelf _delayedRefresh]; };
     self.btTile.onLongPress   = ^{ [weakSelf _presentDialog:CDShadeDialogTypeBluetooth]; };
 
-    self.cellTile.onTap       = ^{ [CDSystemBridge setCellularDataEnabled:![CDSystemBridge isCellularDataEnabled]]; [weakSelf _delayedRefresh]; };
+    self.cellTile.onTap       = ^{
+        if (![CDSystemBridge hasSIMCard]) {
+            UINotificationFeedbackGenerator *errGen = [[UINotificationFeedbackGenerator alloc] init];
+            [errGen notificationOccurred:UINotificationFeedbackTypeWarning];
+            return;
+        }
+        [CDSystemBridge setCellularDataEnabled:![CDSystemBridge isCellularDataEnabled]];
+        [weakSelf _delayedRefresh];
+    };
     self.cellTile.onLongPress = ^{ [weakSelf _presentDialog:CDShadeDialogTypeInternet]; };
 
     self.darkTile.onTap       = ^{ [CDSystemBridge setDarkModeEnabled:![CDSystemBridge isDarkModeEnabled]]; [weakSelf _delayedRefresh]; };
@@ -756,7 +764,7 @@ static void CDHapticImpact(UIImpactFeedbackStyle style) {
     [metaRow.heightAnchor constraintEqualToConstant:18.0].active = YES;
 
     UILabel *verLbl = [[UILabel alloc] init];
-    verLbl.text = @"ChronoDepth 0.8 • Удерживайте плитку";
+    verLbl.text = @"ChronoDepth 0.9 • Удерживайте плитку";
     verLbl.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
     verLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
     verLbl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1136,13 +1144,16 @@ static void CDHapticImpact(UIImpactFeedbackStyle style) {
                  accentColor:accent
                inactiveColor:inactive];
 
-    BOOL cellOn = [CDSystemBridge isCellularDataEnabled];
+    BOOL hasSIM = [CDSystemBridge hasSIMCard];
+    BOOL cellOn = hasSIM && [CDSystemBridge isCellularDataEnabled];
     NSString *carrier = [CDSystemBridge carrierDisplayName];
+    NSString *cellSub = hasSIM ? (cellOn ? [NSString stringWithFormat:@"%@, LTE", carrier] : @"Отключено") : @"Нет SIM-карты";
     [self.cellTile applyActive:cellOn
                          title:@"Мобильный интернет"
-                      subtitle:(cellOn ? [NSString stringWithFormat:@"%@, LTE", carrier] : @"Отключено")
+                      subtitle:cellSub
                    accentColor:accent
                  inactiveColor:inactive];
+    self.cellTile.alpha = hasSIM ? 1.0 : 0.45;
 
     BOOL darkOn = [CDSystemBridge isDarkModeEnabled];
     [self.darkTile applyActive:darkOn
